@@ -1,0 +1,102 @@
+name: Sync upstream tagged release
+
+on:
+  schedule:
+    - cron: "17 6 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check for a release tag on upstream master
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/nightscout/cgm-remote-monitor.git
+          upstream_sha="$(git ls-remote upstream refs/heads/master | awk 'NR == 1 { print $1 }')"
+          if [[ -z "$upstream_sha" ]]; then
+            echo "Could not resolve upstream master" >&2
+            exit 1
+          fi
+
+          release_tag="$(
+            git ls-remote --tags upstream |
+              awk -v target="$upstream_sha" '
+                $1 == target {
+                  tag = $2
+                  sub(/^refs\/tags\//, "", tag)
+                  sub(/\^\{\}$/, "", tag)
+                  if (tag ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+                    print tag
+                    exit
+                  }
+                }
+              '
+          )"
+          if [[ -z "$release_tag" ]]; then
+            echo "No x.y.z release tag points to upstream master; skipping fetch."
+            exit 0
+          fi
+
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "Found release $release_tag at $upstream_sha"
+
+      - name: Fetch and open release pull request
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          UPSTREAM_SHA: ${{ steps.release.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags upstream master
+          git fetch --no-tags origin master
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" origin/master; then
+            echo "Release $RELEASE_TAG is already included in fork master."
+            exit 0
+          fi
+
+          branch="upstream-release/$RELEASE_TAG"
+          existing_pr="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --state open \
+            --base master \
+            --head "$GITHUB_REPOSITORY:$branch" \
+            --json number,headRefOid \
+            --jq '.[0] // empty')"
+          if [[ -n "$existing_pr" ]]; then
+            existing_sha="$(jq -r '.headRefOid' <<< "$existing_pr")"
+            if [[ "$existing_sha" == "$UPSTREAM_SHA" ]]; then
+              echo "Release PR already exists for $RELEASE_TAG."
+              exit 0
+            fi
+            echo "An open release PR exists with an unexpected head; refusing to replace it." >&2
+            exit 1
+          fi
+
+          git switch --detach "$UPSTREAM_SHA"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base master \
+            --head "$branch" \
+            --title "Sync upstream release $RELEASE_TAG" \
+            --body "Updates fork master to the upstream master commit tagged \`$RELEASE_TAG\`. The fork's existing CI must pass before this pull request is merged."

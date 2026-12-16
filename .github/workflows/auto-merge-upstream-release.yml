@@ -1,0 +1,54 @@
+name: Auto-merge upstream release
+
+on:
+  workflow_run:
+    workflows: ["CI test and publish Docker image"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'upstream-release/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge the tested release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_PR_HEAD_SHA: ${{ github.event.workflow_run.pull_requests[0].head.sha }}
+          RUN_PR_HEAD_BRANCH: ${{ github.event.workflow_run.pull_requests[0].head.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RUN_PR_HEAD_BRANCH" =~ ^upstream-release/[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Successful CI run is not for a version-tagged release branch; skipping."
+            exit 0
+          fi
+          if [[ -z "$RUN_PR_HEAD_SHA" ]]; then
+            echo "CI run is not associated with a pull request head; refusing to merge." >&2
+            exit 1
+          fi
+
+          pull_requests="$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/pull_requests")"
+          pr="$(jq -c \
+            --arg branch "$RUN_PR_HEAD_BRANCH" \
+            --arg sha "$RUN_PR_HEAD_SHA" \
+            '[.[] | select(.state == "open" and .head.ref == $branch and .head.sha == $sha and .base.ref == "master")][0] // empty' \
+            <<< "$pull_requests")"
+          if [[ -z "$pr" ]]; then
+            echo "No open master PR matches the exact head tested by CI; skipping."
+            exit 0
+          fi
+
+          pr_number="$(jq -r '.number' <<< "$pr")"
+          gh pr merge "$pr_number" \
+            --repo "$GITHUB_REPOSITORY" \
+            --merge
